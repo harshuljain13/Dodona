@@ -5,13 +5,21 @@ AdmitPerf. Five lines reach into `gateway/admission.py`; everything else is here
 
 Configured from the environment:
 
-    ADMISSION_POLICY      kv_threshold | queue_depth | dual_gate | no_admission
+    ADMISSION_POLICY      kv_threshold | queue_depth | dual_gate | no_admission | learned_risk
     ADMISSION_THRESHOLD   0.90                 a policy parameter
     ADMISSION_MAX_WAITING 60                   a policy parameter
     ADMISSION_ENFORCE     1.0                  fraction of refusals actually applied
     ADMISSION_LOG         traces/single-baseline.jsonl
     ADMISSION_EXPERIMENT  single               what a comparison groups by
     ADMISSION_RUN         baseline             which run within it
+    ADMISSION_KV_TOKENS   190000               KV capacity of one replica, in tokens; with
+                                               it the gate reports kv_committed and
+                                               prompt_share, which learned_risk needs
+    ADMISSION_SLO_MS      30000                an admitted request slower than this is
+                                               recorded as ok=False, the label a learned
+                                               policy trains on
+    ADMISSION_MODEL       models/risk.json     learned_risk: the RiskModel file
+    ADMISSION_MAX_RISK    0.4                  learned_risk: refuse above this risk
 
 Leave ADMISSION_POLICY unset and nothing changes: `Gate.off` is True and the gateway
 keeps its own behaviour. An integration that cannot be switched off is one nobody
@@ -45,9 +53,19 @@ except ImportError:  # pragma: no cover - only on a box without the package
     POLICIES = {}
     AVAILABLE = False
 
+#: Newer than the other four, so an older admitperf still loads them.
+try:
+    from admitperf.policies import LearnedRisk
+
+    POLICIES["learned_risk"] = LearnedRisk
+except ImportError:  # pragma: no cover - admitperf older than learned_risk
+    pass
+
 #: ADMISSION_<NAME> becomes a policy parameter, except these, which configure the
 #: recorder. Passing them through would be a TypeError and a gateway that will not start.
-RESERVED = frozenset({"POLICY", "ENFORCE", "LOG", "EXPERIMENT", "RUN", "NOTES"})
+RESERVED = frozenset(
+    {"POLICY", "ENFORCE", "LOG", "EXPERIMENT", "RUN", "NOTES", "KV_TOKENS", "SLO_MS"}
+)
 
 
 class Gate:
@@ -71,6 +89,10 @@ class Gate:
         #: nothing is recorded, so the report comes back empty for a reason that has
         #: nothing to do with the policy.
         self.log_error: str | None = None
+        kv_tokens = env.get("ADMISSION_KV_TOKENS")
+        self.kv_tokens: float | None = float(kv_tokens) if kv_tokens else None
+        slo_ms = env.get("ADMISSION_SLO_MS")
+        self.slo_ms: float | None = float(slo_ms) if slo_ms else None
 
         if not name:
             self.reason = "ADMISSION_POLICY is unset"
@@ -129,7 +151,9 @@ class Gate:
     # -- the metrics the policy reads --------------------------------------
 
     @staticmethod
-    def metrics(router: Any) -> dict[str, float]:
+    def metrics(
+        router: Any, prompt_tokens: int | None = None, kv_tokens: float | None = None
+    ) -> dict[str, float]:
         """Snapshots from the router, under the names AdmitPerf's signals expect.
 
         vLLM's own names (`vllm:kv_cache_usage_perc`), not this gateway's. A signal is
@@ -145,6 +169,11 @@ class Gate:
         file: `kv_cache_usage: 0.0` reads as a completely empty cache, the one value that
         guarantees every policy admits, so a failed scrape would silently switch
         admission off.
+
+        With the replica's KV capacity known (`kv_tokens`), two more: `kv_committed`, the
+        best replica's resident KV plus the prefill it still owes, and `prompt_share`,
+        this request's prompt. Both as shares of one replica's cache. Without the
+        capacity they are omitted, and a policy that needs them admits.
         """
         snaps = []
         for pool in ("prefill", "decode"):
@@ -171,11 +200,22 @@ class Gate:
         if running:
             out["vllm:num_requests_running"] = float(sum(running))
 
+        if kv_tokens:
+            if prompt_tokens is not None:
+                out["admitperf:prompt_share"] = float(prompt_tokens) / kv_tokens
+            seen = [s for s in snaps if s.kv_free_ratio is not None]
+            if seen:
+                best = max(seen, key=lambda s: s.kv_free_ratio)
+                owed = getattr(best, "uncached_prefill_tokens", None) or 0
+                out["admitperf:kv_committed"] = (1.0 - best.kv_free_ratio) + owed / kv_tokens
+
         return out
 
     # -- the decision -------------------------------------------------------
 
-    def decide(self, router: Any, request_id: str | None = None) -> Any:
+    def decide(
+        self, router: Any, request_id: str | None = None, prompt_tokens: int | None = None
+    ) -> Any:
         """ADMIT or REJECT, recorded either way. None when the gate is off.
 
         Never raises. `Policy.__call__` already fails open — a policy that raises admits,
@@ -185,7 +225,8 @@ class Gate:
         if self.policy is None:
             return None
         try:
-            return self.policy(self.metrics(router), request_id=request_id)
+            m = self.metrics(router, prompt_tokens, self.kv_tokens)
+            return self.policy(m, request_id=request_id)
         except Exception:  # pragma: no cover
             return None
 
@@ -197,6 +238,8 @@ class Gate:
         """
         if self.policy is None:
             return
+        if "ok" not in facts and self.slo_ms is not None and "latency_ms" in facts:
+            facts["ok"] = bool(facts.get("served", True)) and facts["latency_ms"] <= self.slo_ms
         try:
             self.policy.outcome(request_id, **facts)
         except Exception:  # pragma: no cover

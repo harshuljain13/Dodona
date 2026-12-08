@@ -57,7 +57,9 @@ class Gateway:
         # AdmitPerf decides whether to serve at all. After the tenant cap, because a
         # quota refusal is the client's fault and says nothing about capacity; before
         # `place`, because choosing among replicas is a different question.
-        decision = self.gate.decide(self.router, request_id=req.id)
+        decision = self.gate.decide(
+            self.router, request_id=req.id, prompt_tokens=req.prompt_tokens
+        )
         if decision is not None and not decision.admitted:
             METRICS.inc_shed(decision.reason, decision.status)
             self.refresh_metrics()
@@ -71,6 +73,7 @@ class Gateway:
 
         result = self.router.place(req)
         if isinstance(result, Shed):
+            self.gate.outcome(req.id, status=result.status, served=False, ok=False)
             METRICS.inc_shed(result.reason, result.status)
             self.refresh_metrics()
             METRICS.observe_duration("gateway", time.perf_counter() - t0)
@@ -85,6 +88,7 @@ class Gateway:
         try:
             hop, completion = enqueue(result, req)
         except SliceOOM:
+            self.gate.outcome(req.id, status=503, served=False, ok=False)
             METRICS.observe_duration("gateway", time.perf_counter() - t0)
             return Response(
                 status=503,
@@ -92,6 +96,7 @@ class Gateway:
                 body={"error": {"type": "slice_oom", "message": "gpumem slice exceeded"}},
             )
         except (OSError, TimeoutError, urllib.error.URLError):
+            self.gate.outcome(req.id, status=503, served=False, ok=False)
             METRICS.inc_shed("no_eligible_pod", 503)
             METRICS.observe_duration("gateway", time.perf_counter() - t0)
             return Shed(
